@@ -1,0 +1,453 @@
+From c62bf1e6c1b4db155a9d74c0e756de24ca15c0e6 Mon Sep 17 00:00:00 2001
+From: glimmer-spark contributors <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 06:12:32 -0500
+Subject: [PATCH 2/3] ddtree-bench: DDTree draft-tree verification for DFlash2;
+ few-row MMQ up to 4 column groups (32 cols)
+
+---
+ examples/CMakeLists.txt                |   1 +
+ examples/ddtree-bench/CMakeLists.txt   |   4 +
+ examples/ddtree-bench/ddtree-bench.cpp | 384 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cu          |   5 +-
+ 4 files changed, 393 insertions(+), 1 deletion(-)
+ create mode 100644 examples/ddtree-bench/CMakeLists.txt
+ create mode 100644 examples/ddtree-bench/ddtree-bench.cpp
+
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..257146c 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -31,6 +31,7 @@ else()
+     add_subdirectory(simple-chat)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
++    add_subdirectory(ddtree-bench)
+     add_subdirectory(gen-docs)
+     add_subdirectory(training)
+     add_subdirectory(diffusion)
+diff --git a/examples/ddtree-bench/CMakeLists.txt b/examples/ddtree-bench/CMakeLists.txt
+new file mode 100644
+index 0000000..765d710
+--- /dev/null
++++ b/examples/ddtree-bench/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(TARGET llama-ddtree-bench)
++add_executable(${TARGET} ddtree-bench.cpp)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/ddtree-bench/ddtree-bench.cpp b/examples/ddtree-bench/ddtree-bench.cpp
+new file mode 100644
+index 0000000..d01c618
+--- /dev/null
++++ b/examples/ddtree-bench/ddtree-bench.cpp
+@@ -0,0 +1,384 @@
++// DDTree for DFlash2: verify a best-first tree of drafter continuations in one target pass.
++// The tree is the top-B prefixes of the drafter's selector lattice by path probability; the target checks all
++// of them at once with an ancestor-only mask built from multi-sequence tokens (one sequence per leaf).
++// env: DDT_BUDGET (nodes besides the root, default 24), DDT_CHAIN=1 (greedy chain only, the stock path),
++//      DDT_OUT (file that receives the generated text)
++#include "arg.h"
++#include "common.h"
++#include "sampling.h"
++#include "speculative.h"
++#include "log.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <clocale>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <queue>
++#include <string>
++#include <vector>
++
++struct tnode {
++    int         parent; // -1: root
++    int         depth;  // 0: root
++    int         k;      // candidate index in the lattice row of this depth
++    llama_token tok;
++    float       logp;   // path log-probability
++    std::vector<int> children;
++    std::vector<llama_seq_id> leaves; // leaf seqs in the subtree
++    int         row = -1;              // index in the target batch
++};
++
++int main(int argc, char ** argv) {
++    std::setlocale(LC_NUMERIC, "C");
++
++    common_params params;
++    common_init();
++
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SPECULATIVE)) {
++        return 1;
++    }
++
++    const int  budget = getenv("DDT_BUDGET") ? atoi(getenv("DDT_BUDGET")) : 24;
++    const bool chain  = getenv("DDT_CHAIN") && atoi(getenv("DDT_CHAIN")) != 0;
++    const bool check  = getenv("DDT_CHECK") && atoi(getenv("DDT_CHECK")) != 0; // re-score each accepted path as a plain chain
++
++    // every tree node needs logits; a token in several sequences must not trip a per-seq output cap
++    params.n_outputs_max         = params.n_batch;
++    params.n_outputs_max_per_seq = 0;
++    params.kv_unified            = true;
++    if (params.n_parallel < budget + 3) {
++        params.n_parallel = budget + 3;
++    }
++
++    llama_backend_init();
++    llama_numa_init(params.numa);
++
++    params.speculative.draft.ctx_paired = true;
++
++    auto llama_init_tgt = common_init_from_params(params);
++    llama_model   * model_tgt = llama_init_tgt->model();
++    llama_context * ctx_tgt   = llama_init_tgt->context();
++    const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
++
++    common_speculative_init_result_ptr spec_init;
++    {
++        common_params params_dft = common_base_params_to_speculative(params);
++        spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
++        params.speculative.draft.ctx_tgt = ctx_tgt;
++        params.speculative.draft.ctx_dft = spec_init->context();
++    }
++    llama_context * ctx_dft = params.speculative.draft.ctx_dft;
++    GGML_ASSERT(ctx_dft);
++
++    const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++    GGML_ASSERT(!use_ckpt_tgt && "tree verify needs partial sequence removal on the target");
++
++    const llama_model * model_dft = llama_get_model(ctx_dft);
++    const int top_k      = llama_model_dflash_selector_top_k(model_dft);
++    const int n_embd_dec = llama_model_n_embd(model_dft);
++    LOG_INF("ddtree: budget=%d chain=%d top_k=%d n_embd_dec=%d n_seq_max=%d\n",
++            budget, (int) chain, top_k, n_embd_dec, params.n_parallel);
++
++    std::vector<llama_token> inp = common_tokenize(ctx_tgt, params.prompt, true, true);
++    GGML_ASSERT(inp.size() >= 2 && (int) inp.size() < (int) llama_n_batch(ctx_tgt));
++
++    const auto t_enc_start = ggml_time_us();
++
++    common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
++
++    common_speculative * spec = common_speculative_init(params.speculative, 1);
++    GGML_ASSERT(spec);
++
++    const llama_seq_id s0 = 0;
++    auto * mem_tgt = llama_get_memory(ctx_tgt);
++    auto * mem_dft = llama_get_memory(ctx_dft);
++
++    {
++        common_batch batch_prompt(ctx_tgt);
++        for (size_t i = 0; i + 1 < inp.size(); ++i) {
++            batch_prompt.add(inp[i], i, s0, false);
++        }
++        llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
++        GGML_ASSERT(common_speculative_process(spec, batch_prompt));
++    }
++
++    llama_token id_last = inp.back();
++    llama_tokens prompt_tgt(inp.begin(), inp.end() - 1);
++    int n_past = inp.size() - 1;
++    common_speculative_begin(spec, s0, prompt_tgt);
++
++    common_batch batch_tgt(ctx_tgt);
++    common_batch batch_inj(ctx_dft);
++    llama_tokens draft;
++    std::string  out_text;
++
++    int n_predict = 0, n_rounds = 0, n_accept = 0, n_nodes = 0;
++    const std::vector<int> sub_b = { 4, 8, 12, 16, 20, 23, 27, 31, 39, 47, 55, 63 };
++    std::vector<long> sub_acc(sub_b.size(), 0); long chain_acc = 0;
++    int n_chk = 0, n_chk_mis = 0; double chk_maxdiff = 0.0;
++    int64_t t_draft = 0, t_tree = 0, t_verify = 0, t_accept = 0, t_post = 0, t0 = 0;
++    auto tick = [&](int64_t & acc_us) { const int64_t t = ggml_time_us(); acc_us += t - t0; t0 = t; };
++    bool has_eos = false;
++
++    std::vector<float> lat; // copy of the lattice rows 1..n_pos
++    std::vector<tnode> T;
++
++    const auto t_enc_end   = ggml_time_us();
++    const auto t_dec_start = ggml_time_us();
++
++    while (true) {
++        int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
++        if (params.n_predict >= 0) {
++            n_draft_max = std::min(n_draft_max, params.n_predict - n_predict - 1);
++        }
++        n_draft_max = std::max(n_draft_max, 0);
++
++        t0 = ggml_time_us();
++        draft.clear();
++        common_speculative_get_draft_params(spec, s0) = {
++            /* .drafting = */ true,
++            /* .n_max    = */ n_draft_max,
++            /* .pos0     = */ n_past,
++            /* .id_last  = */ id_last,
++            /* .prompt   = */ &prompt_tgt,
++            /* .result   = */ &draft,
++        };
++        common_speculative_draft(spec);
++
++        // the noise block of the draft is rows 0..n_pos of the drafter output; row 0 is id_last
++        const int n_pos = std::min<int>(draft.empty() ? 0 : (int) params.speculative.draft.n_max, n_draft_max);
++        {
++            const float * L = llama_get_embeddings_nextn(ctx_dft);
++            lat.assign(L, L + (size_t) (n_pos + 1) * n_embd_dec);
++        }
++        llama_memory_seq_rm(mem_dft, s0, n_past, -1);
++        tick(t_draft);
++
++        auto row_of   = [&](int depth) { return lat.data() + (size_t) depth * n_embd_dec; };
++        auto trans_of = [&](int depth, int pred) { return row_of(depth) + top_k + (size_t) pred * top_k; };
++        // log-softmax of the transition scores into depth from predecessor pred, sorted best first
++        auto ranked = [&](int depth, int pred) {
++            const float * s = trans_of(depth, pred);
++            float mx = *std::max_element(s, s + top_k);
++            double z = 0.0;
++            for (int k = 0; k < top_k; ++k) z += std::exp((double) s[k] - mx);
++            std::vector<std::pair<float,int>> r(top_k);
++            for (int k = 0; k < top_k; ++k) r[k] = { (float) ((double) s[k] - mx - std::log(z)), k };
++            std::sort(r.begin(), r.end(), [](auto & a, auto & b) { return a.first > b.first; });
++            return r;
++        };
++
++        // build the tree
++        T.clear();
++        T.push_back({ -1, 0, 0, id_last, 0.0f, {}, {} });
++        if (n_pos > 0) {
++            if (chain) {
++                int pred = 0;
++                for (int d = 1; d <= n_pos && d <= (int) draft.size(); ++d) {
++                    auto r = ranked(d, pred);
++                    const int k = r[0].second;
++                    T.push_back({ (int) T.size() - 1, d, k, (llama_token) row_of(d)[k], T.back().logp + r[0].first, {}, {} });
++                    T[T.size() - 2].children.push_back((int) T.size() - 1);
++                    pred = k;
++                }
++            } else {
++                // best-first over (parent node, rank among its children)
++                struct cand { float lp; int parent; int rank; };
++                auto cmp = [](const cand & a, const cand & b) { return a.lp < b.lp; };
++                std::priority_queue<cand, std::vector<cand>, decltype(cmp)> pq(cmp);
++                std::vector<std::vector<std::pair<float,int>>> rk; // per node: ranked children
++                rk.push_back(ranked(1, 0));
++                pq.push({ rk[0][0].first, 0, 0 });
++                while (!pq.empty() && (int) T.size() - 1 < budget) {
++                    cand c = pq.top(); pq.pop();
++                    const tnode & p = T[c.parent];
++                    const int d = p.depth + 1;
++                    const int k = rk[c.parent][c.rank].second;
++                    const int id = (int) T.size();
++                    T.push_back({ c.parent, d, k, (llama_token) row_of(d)[k], c.lp, {}, {} });
++                    T[c.parent].children.push_back(id);
++                    if (c.rank + 1 < top_k) {
++                        pq.push({ T[c.parent].logp + rk[c.parent][c.rank + 1].first, c.parent, c.rank + 1 });
++                    }
++                    if (d < n_pos) {
++                        rk.push_back(ranked(d + 1, k));
++                        pq.push({ T[id].logp + rk[id][0].first, id, 0 });
++                    } else {
++                        rk.emplace_back();
++                    }
++                }
++            }
++        }
++
++        // leaves get seq ids 1..; nodes were appended parents-first, so a reverse sweep collects subtrees
++        llama_seq_id next_seq = 1;
++        for (int i = (int) T.size() - 1; i >= 0; --i) {
++            if (T[i].children.empty() && i != 0) {
++                T[i].leaves.push_back(next_seq++);
++            }
++            if (T[i].parent >= 0) {
++                auto & pl = T[T[i].parent].leaves;
++                pl.insert(pl.end(), T[i].leaves.begin(), T[i].leaves.end());
++            }
++        }
++        const int n_leaves = next_seq - 1;
++
++        // every leaf sees the context
++        for (llama_seq_id l = 1; l <= n_leaves; ++l) {
++            llama_memory_seq_cp(mem_tgt, s0, l, -1, -1);
++        }
++
++        // target batch in DFS preorder (children best first), so each leaf's positions are consecutive
++        batch_tgt.clear();
++        {
++            std::vector<int> st = { 0 };
++            while (!st.empty()) {
++                const int i = st.back(); st.pop_back();
++                std::vector<llama_seq_id> seqs;
++                if (i == 0) {
++                    seqs.push_back(s0);
++                }
++                seqs.insert(seqs.end(), T[i].leaves.begin(), T[i].leaves.end());
++                T[i].row = batch_tgt.size();
++                batch_tgt.add(T[i].tok, n_past + T[i].depth, seqs, true);
++                for (int c = (int) T[i].children.size() - 1; c >= 0; --c) {
++                    st.push_back(T[i].children[c]);
++                }
++            }
++        }
++        tick(t_tree);
++        const int rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
++        if (rc != 0) {
++            LOG_ERR("target decode failed rc=%d (tree of %zu)\n", rc, T.size());
++            break;
++        }
++
++        // sample and match down the tree
++        llama_synchronize(ctx_tgt);
++        tick(t_verify);
++        std::vector<int> path = { 0 };
++        std::vector<llama_token> ids;
++        while (true) {
++            const tnode & cur = T[path.back()];
++            const llama_token t = common_sampler_sample(smpl.get(), ctx_tgt, cur.row);
++            common_sampler_accept(smpl.get(), t, true);
++            ids.push_back(t);
++            int nxt = -1;
++            for (int c : cur.children) {
++                if (T[c].tok == t) { nxt = c; break; }
++            }
++            if (nxt < 0 || llama_vocab_is_eog(vocab, t)) {
++                break;
++            }
++            path.push_back(nxt);
++        }
++        const int acc = (int) path.size() - 1;
++        // acceptance a smaller budget would have had on this same trajectory: nodes are numbered in pop order
++        for (size_t q = 0; q < sub_b.size(); ++q) {
++            int a = 0;
++            while (a < acc && path[a + 1] <= sub_b[q]) a++;
++            sub_acc[q] += a;
++        }
++        {
++            int a = 0;
++            while (a < acc && T[path[a]].children[0] == path[a + 1]) a++;
++            chain_acc += a;
++        }
++        std::vector<std::pair<int,float>> tree_top;
++        const int n_vocab = llama_vocab_n_tokens(vocab);
++        auto top1 = [&](const float * lg) { int b = 0; for (int v = 1; v < n_vocab; ++v) if (lg[v] > lg[b]) b = v; return std::make_pair(b, lg[b]); };
++        if (check) {
++            for (int j = 0; j <= acc; ++j) tree_top.push_back(top1(llama_get_logits_ith(ctx_tgt, T[path[j]].row)));
++        }
++        tick(t_accept);
++
++        // keep the accepted path in seq 0, drop the leaf sequences
++        if (acc > 0) {
++            const tnode & last = T[path.back()];
++            llama_memory_seq_cp(mem_tgt, last.leaves[0], s0, n_past + 1, n_past + acc + 1);
++        }
++        for (llama_seq_id l = 1; l <= n_leaves; ++l) {
++            llama_memory_seq_rm(mem_tgt, l, -1, -1);
++        }
++        llama_memory_seq_rm(mem_tgt, s0, n_past + acc + 1, -1);
++
++        // feed the drafter the target features of the root and the accepted nodes only
++        batch_inj.clear();
++        for (int j = 0; j <= acc; ++j) {
++            const llama_pos p = n_past + j;
++            const llama_pos pos_arr[4] = { p, p, p, 0 };
++            batch_inj.add_embd_row(T[path[j]].row, pos_arr, s0, false);
++        }
++        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inj.get()) != 0) {
++            LOG_ERR("drafter injection failed\n");
++            break;
++        }
++        llama_memory_seq_rm(mem_dft, s0, n_past + acc + 1, -1);
++
++        llama_synchronize(ctx_dft);
++        tick(t_post);
++        if (check) {
++            const llama_seq_id sc = n_leaves + 1;
++            llama_memory_seq_cp(mem_tgt, s0, sc, 0, n_past);
++            common_batch bc(ctx_tgt);
++            for (int j = 0; j <= acc; ++j) bc.add(T[path[j]].tok, n_past + j, sc, true);
++            GGML_ASSERT(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, bc.get()) == 0);
++            for (int j = 0; j <= acc; ++j) {
++                auto c = top1(llama_get_logits_ith(ctx_tgt, j));
++                n_chk++;
++                if (c.first != tree_top[j].first) n_chk_mis++;
++                chk_maxdiff = std::max(chk_maxdiff, (double) std::fabs(c.second - tree_top[j].second));
++            }
++            llama_memory_seq_rm(mem_tgt, sc, -1, -1);
++            t0 = ggml_time_us();
++        }
++        n_rounds++;
++        n_nodes  += (int) T.size() - 1;
++        n_accept += acc;
++        n_past   += acc + 1;
++
++        for (size_t i = 0; i < ids.size(); ++i) {
++            prompt_tgt.push_back(id_last);
++            id_last = ids[i];
++            n_predict++;
++            if (llama_vocab_is_eog(vocab, id_last)) {
++                has_eos = true;
++                break;
++            }
++            out_text += common_token_to_piece(ctx_tgt, id_last);
++        }
++
++        if ((params.n_predict >= 0 && n_predict >= params.n_predict) || has_eos) {
++            break;
++        }
++    }
++
++    const auto t_dec_end = ggml_time_us();
++    const double dec_s = (t_dec_end - t_dec_start) / 1e6;
++
++    if (const char * of = getenv("DDT_OUT")) {
++        if (FILE * f = fopen(of, "wb")) {
++            fwrite(out_text.data(), 1, out_text.size(), f);
++            fclose(f);
++        }
++    }
++
++    LOG_INF("ddtree: prompt %zu tok in %.2fs\n", inp.size(), (t_enc_end - t_enc_start) / 1e6);
++    printf("{\"chain_rank0_acc\": %.3f", (double) chain_acc / std::max(1, n_rounds));
++    for (size_t q = 0; q < sub_b.size(); ++q) printf(", \"acc_b%d\": %.3f", sub_b[q], (double) sub_acc[q] / std::max(1, n_rounds));
++    printf("}\n");
++    if (check) printf("{\"check_nodes\": %d, \"argmax_mismatch\": %d, \"max_top_logit_diff\": %.4f}\n", n_chk, n_chk_mis, chk_maxdiff);
++    printf("{\"budget\": %d, \"chain\": %d, \"n_predict\": %d, \"dec_s\": %.3f, \"tok_s\": %.2f, \"rounds\": %d, "
++           "\"acc_per_round\": %.3f, \"ms_draft\": %.2f, \"ms_tree\": %.2f, \"ms_verify\": %.2f, \"ms_accept\": %.2f, \"ms_post\": %.2f, \"tok_per_round\": %.3f, \"nodes_per_round\": %.1f, \"ms_per_round\": %.2f}\n",
++           budget, (int) chain, n_predict, dec_s, n_predict / dec_s, n_rounds,
++           (double) n_accept / std::max(1, n_rounds), t_draft/1e3/std::max(1,n_rounds), t_tree/1e3/std::max(1,n_rounds), t_verify/1e3/std::max(1,n_rounds), t_accept/1e3/std::max(1,n_rounds), t_post/1e3/std::max(1,n_rounds), (double) n_predict / std::max(1, n_rounds),
++           (double) n_nodes / std::max(1, n_rounds), 1000.0 * dec_s / std::max(1, n_rounds));
++    fflush(stdout);
++
++    common_speculative_free(spec);
++    llama_backend_free();
++    return 0;
++}
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 1657ae6..d0e9576 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -23,7 +23,7 @@ using namespace ggml_cuda_mma;
+ // Its warps split K in units of 256 values and copy raw src0 rows into their own cp.async ring, src1 is quantized to the MMA fragment layout.
+ // MUL_MAT_ID: one column group per expert and CUDA block, for short rows the warps split the rows instead of K (64 rows per block).
+ 
+-static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
++static constexpr int MMQ_FEW_MAX_NCG = 4;  // max. number of column groups (4 on GB10 for draft-tree verify batches up to 32)
+ static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
+ static constexpr int MMQ_FEW_NWARPS  = 4;
+ 
+@@ -1394,6 +1394,9 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+         case 3:
+             launch_mul_mat_q_few<type, 3, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             break;
++        case 4:
++            launch_mul_mat_q_few<type, 4, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++            break;
+         default:
+             GGML_ABORT("fatal error");
+     }
+-- 
+2.43.0
+

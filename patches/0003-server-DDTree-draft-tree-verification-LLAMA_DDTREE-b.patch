@@ -1,0 +1,309 @@
+From e0ebc2eac4c943b8668edd9d22d20b28509580d5 Mon Sep 17 00:00:00 2001
+From: glimmer-spark contributors <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 07:22:15 -0500
+Subject: [PATCH 3/3] server: DDTree draft-tree verification
+ (LLAMA_DDTREE=<budget>, -np 1 -kvu)
+
+---
+ common/common.cpp               |   4 +
+ tools/server/server-context.cpp | 203 +++++++++++++++++++++++++++++++-
+ 2 files changed, 205 insertions(+), 2 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 7fd7cb1..046e310 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2209,6 +2209,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
++    // DDTree draft-tree verification: one sequence per tree leaf (see tools/server/server-context.cpp)
++    if (const char * ddt = getenv("LLAMA_DDTREE"); ddt && atoi(ddt) > 0) {
++        cparams.n_seq_max += (uint32_t) atoi(ddt) + 1;
++    }
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794..1ba3f5e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -28,7 +28,9 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cinttypes>
++#include <cmath>
+ #include <deque>
++#include <queue>
+ #include <exception>
+ #include <memory>
+ #include <filesystem>
+@@ -47,6 +49,8 @@
+ 
+ constexpr int HTTP_POLLING_SECONDS = 1;
+ 
++static int ddt_budget(); // DDTree, defined below
++
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
+@@ -64,11 +68,114 @@ static common_speculative_output_limits server_output_limits(const common_params
+     auto result = common_speculative_get_output_limits(
+             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+ 
++    if (ddt_budget() > 0) {
++        // every tree node needs logits and a node counts for each leaf below it
++        result.total   = params.n_batch;
++        result.per_seq = params.n_batch;
++    }
+     result.total   = std::max<int32_t>(1, result.total);
+     result.per_seq = std::max<int32_t>(1, result.per_seq);
+     return result;
+ }
+ 
++
++// DDTree (arXiv 2604.12989) for DFlash2: instead of one greedy chain, verify the top-B prefixes of the drafter's
++// selector lattice (best-first by path probability) in one target pass. Each leaf is its own sequence and every
++// node belongs to the leaves below it, so the KV mask gives every node exactly its ancestors.
++// Enabled with LLAMA_DDTREE=<budget> (nodes besides the root), one slot, a DFlash2 drafter and --kv-unified.
++static int ddt_budget() {
++    static const int b = getenv("LLAMA_DDTREE") ? std::max(0, atoi(getenv("LLAMA_DDTREE"))) : 0;
++    return b;
++}
++
++struct ddt_tree {
++    // nodes in DFS preorder (children best first), 0 is the root (the last sampled token)
++    std::vector<int>                       parent;
++    std::vector<int>                       depth;
++    std::vector<llama_token>               tok;
++    std::vector<std::vector<int>>          children;
++    std::vector<std::vector<llama_seq_id>> seqs;     // first entry is the one the mask uses
++    std::vector<llama_seq_id>              leaves;
++
++    void clear() { parent.clear(); depth.clear(); tok.clear(); children.clear(); seqs.clear(); leaves.clear(); }
++    int  size() const { return (int) tok.size(); }
++};
++
++// lat: rows 0..n_pos of the DFlash2 lattice, row i = [top_k ids as float | top_k x top_k transition scores]
++static void ddt_build(ddt_tree & t, const float * lat, int n_embd_dec, int top_k, int n_pos, llama_token root,
++                      int budget, llama_seq_id seq_root, llama_seq_id seq_leaf0) {
++    struct pnode { int parent; int depth; int k; float lp; std::vector<int> ch; std::vector<std::pair<float,int>> rk; };
++    auto ranked = [&](int d, int pred) {
++        const float * s = lat + (size_t) d * n_embd_dec + top_k + (size_t) pred * top_k;
++        const float mx = *std::max_element(s, s + top_k);
++        double z = 0.0;
++        for (int k = 0; k < top_k; ++k) z += std::exp((double) s[k] - mx);
++        std::vector<std::pair<float,int>> r(top_k);
++        for (int k = 0; k < top_k; ++k) r[k] = { (float) ((double) s[k] - mx - std::log(z)), k };
++        std::sort(r.begin(), r.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
++        return r;
++    };
++    std::vector<pnode> P;
++    P.push_back({ -1, 0, 0, 0.0f, {}, n_pos > 0 ? ranked(1, 0) : std::vector<std::pair<float,int>>{} });
++    struct cand { float lp; int parent; int rank; };
++    auto cmp = [](const cand & a, const cand & b) { return a.lp < b.lp; };
++    std::priority_queue<cand, std::vector<cand>, decltype(cmp)> pq(cmp);
++    if (n_pos > 0) {
++        pq.push({ P[0].rk[0].first, 0, 0 });
++    }
++    while (!pq.empty() && (int) P.size() - 1 < budget) {
++        const cand c = pq.top(); pq.pop();
++        const int d  = P[c.parent].depth + 1;
++        const int k  = P[c.parent].rk[c.rank].second;
++        const int id = (int) P.size();
++        P.push_back({ c.parent, d, k, c.lp, {}, d < n_pos ? ranked(d + 1, k) : std::vector<std::pair<float,int>>{} });
++        P[c.parent].ch.push_back(id);
++        if (c.rank + 1 < top_k) {
++            pq.push({ P[c.parent].lp + P[c.parent].rk[c.rank + 1].first, c.parent, c.rank + 1 });
++        }
++        if (d < n_pos) {
++            pq.push({ P[id].lp + P[id].rk[0].first, id, 0 });
++        }
++    }
++    // leaves in pop order get seq ids, subtree leaf sets by a reverse sweep (parents precede children)
++    std::vector<std::vector<llama_seq_id>> lv(P.size());
++    llama_seq_id next = seq_leaf0;
++    for (int i = (int) P.size() - 1; i >= 0; --i) {
++        if (i > 0 && P[i].ch.empty()) {
++            lv[i].push_back(next++);
++        }
++        if (P[i].parent >= 0) {
++            auto & pl = lv[P[i].parent];
++            pl.insert(pl.end(), lv[i].begin(), lv[i].end());
++        }
++    }
++    // DFS preorder
++    t.clear();
++    std::vector<int> map(P.size(), -1);
++    std::vector<int> st = { 0 };
++    while (!st.empty()) {
++        const int i = st.back(); st.pop_back();
++        map[i] = t.size();
++        t.parent.push_back(P[i].parent < 0 ? -1 : map[P[i].parent]);
++        t.depth.push_back(P[i].depth);
++        t.tok.push_back(i == 0 ? root : (llama_token) lat[(size_t) P[i].depth * n_embd_dec + P[i].k]);
++        t.children.emplace_back();
++        std::vector<llama_seq_id> sq;
++        if (i == 0) {
++            sq.push_back(seq_root);
++        }
++        sq.insert(sq.end(), lv[i].begin(), lv[i].end());
++        t.seqs.push_back(std::move(sq));
++        if (P[i].parent >= 0) {
++            t.children[t.parent.back()].push_back(map[i]);
++        }
++        for (int c = (int) P[i].ch.size() - 1; c >= 0; --c) {
++            st.push_back(P[i].ch[c]);
++        }
++    }
++    t.leaves = lv[0];
++}
++
+ // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+ static std::vector<llama_token> server_accept_replay(
+         common_sampler * smpl,
+@@ -164,6 +271,7 @@ struct server_batch {
+         int32_t span_type = 0;
+         int32_t attn_scope = 0;
+         int32_t i_embd = -1; // row in embd, -1 if this is a token
++        std::vector<llama_seq_id> seqs; // DDTree: explicit sequence set (the first one masks), empty = { id_slot }
+     };
+     std::vector<token> tokens;
+     int32_t n_tokens_alloc = 0;
+@@ -268,7 +376,11 @@ struct server_batch {
+             if (t.i_embd >= 0) {
+                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+             } else {
+-                view.add(t.token, t.pos[0], t.id_slot, t.output);
++                if (t.seqs.empty()) {
++                    view.add(t.token, t.pos[0], t.id_slot, t.output);
++                } else {
++                    view.add(t.token, t.pos[0], t.seqs, t.output);
++                }
+             }
+             view.tokens.back().span       = t.span;
+             view.tokens.back().span_type  = t.span_type;
+@@ -319,6 +431,10 @@ struct server_slot {
+     std::vector<std::vector<llama_token_data>> spec_draft_q;
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
++
++    // DDTree: the tree being verified this step (spec_draft holds its nodes 1.. in DFS order)
++    ddt_tree ddt;
++    bool     ddt_active = false;
+     common_prompt_checkpoint spec_ckpt;
+     bool spec_is_replay = false;
+     std::mt19937 spec_synth_rng;
+@@ -708,10 +824,20 @@ struct server_slot {
+ 
+             auto pos0 = prompt.tokens.pos_next();
+ 
++            if (ddt_active) {
++                // spec_i_batch above already lists the batch rows of the root and the DFS nodes
++                for (int i = 0; i < ddt.size(); i++) {
++                    add_ok &= batch.add(id, i == 0 ? sampled : ddt.tok[i], pos0 + ddt.depth[i], true, false);
++                    if (add_ok) {
++                        batch.tokens.back().seqs = ddt.seqs[i];
++                    }
++                }
++            } else {
+             add_ok &= batch.add(id, sampled, pos0++, true, false);
+             for (auto token : spec_draft) {
+                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+             }
++            }
+         }
+ 
+         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
+@@ -4236,6 +4362,30 @@ private:
+             auto & draft = slot.spec_draft;
+             auto & ckpt  = slot.spec_ckpt;
+ 
++            slot.ddt_active = false;
++            if (ddt_budget() > 0 && slots.size() == 1 && !draft.empty() && ctx_dft) {
++                const int     top_k = llama_model_dflash_selector_top_k(llama_get_model(ctx_dft));
++                const float * lat   = top_k > 0 ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
++                if (lat) {
++                    const int          n_pos = std::min(common_speculative_n_max(spec.get()), slot.get_n_draft_max());
++                    const llama_seq_id leaf0 = (llama_seq_id) slots.size();
++                    auto * mem_t = llama_get_memory(ctx_tgt);
++                    for (int l = 0; l <= ddt_budget(); ++l) {
++                        llama_memory_seq_rm(mem_t, leaf0 + l, -1, -1); // leftovers of an interrupted step
++                    }
++                    ddt_build(slot.ddt, lat, llama_model_n_embd(llama_get_model(ctx_dft)), top_k, n_pos, slot.sampled,
++                              ddt_budget(), slot.id, leaf0);
++                    if (slot.ddt.size() > 1) {
++                        for (const auto l : slot.ddt.leaves) {
++                            llama_memory_seq_cp(mem_t, slot.id, l, -1, -1);
++                        }
++                        draft.assign(slot.ddt.tok.begin() + 1, slot.ddt.tok.end());
++                        slot.spec_draft_q.clear();
++                        slot.ddt_active = true;
++                    }
++                }
++            }
++
+             slot.stats.n_draft_tokens += draft.size();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+@@ -5359,7 +5509,56 @@ private:
+                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+ 
+                 std::vector<llama_token> accepted;
+-                if (!synth_probs.empty()) {
++                if (slot.ddt_active) {
++                    // walk the tree: sample the target at each node and follow the child that matches
++                    const auto & T = slot.ddt;
++                    std::vector<int> path = { 0 };
++                    while (true) {
++                        const int cur = path.back();
++                        const llama_token t = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[cur]);
++                        common_sampler_accept(slot.smpl.get(), t, true);
++                        accepted.push_back(t);
++                        int nxt = -1;
++                        for (const int c : T.children[cur]) {
++                            if (T.tok[c] == t) { nxt = c; break; }
++                        }
++                        if (nxt < 0) {
++                            break;
++                        }
++                        path.push_back(nxt);
++                    }
++                    const int       acc  = (int) path.size() - 1;
++                    const llama_pos base = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1;
++
++                    // the accepted path joins the slot sequence, the leaf sequences go away
++                    auto * mem_t = llama_get_memory(slot.ctx_tgt);
++                    if (acc > 0) {
++                        llama_memory_seq_cp(mem_t, T.seqs[path.back()][0], slot.id, base + 1, base + acc + 1);
++                    }
++                    for (const auto l : T.leaves) {
++                        llama_memory_seq_rm(mem_t, l, -1, -1);
++                    }
++
++                    // the drafter got the root from common_speculative_process, it gets the accepted nodes here
++                    if (slot.ctx_dft && acc > 0) {
++                        common_batch inj(slot.ctx_dft);
++                        for (int j = 1; j <= acc; ++j) {
++                            const llama_pos p     = base + j;
++                            const llama_pos pa[4] = { p, p, p, 0 };
++                            inj.add_embd_row(spec_i_batch[path[j]] - off, pa, slot.id, false);
++                        }
++                        if (llama_process(slot.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, inj.get()) != 0) {
++                            SLT_WRN(slot, "%s", "DDTree: drafter injection failed\n");
++                        }
++                    }
++
++                    std::vector<int32_t> rows;
++                    for (const int j : path) {
++                        rows.push_back(spec_i_batch[j]);
++                    }
++                    spec_i_batch = std::move(rows); // per accepted token, for the token probabilities below
++                    slot.ddt_active = false;
++                } else if (!synth_probs.empty()) {
+                     // synthetic acceptance replaces verification entirely, so it comes first
+                     accepted = server_sample_and_accept_synth(
+                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+-- 
+2.43.0
+

@@ -1,0 +1,31 @@
+From 6ef2a724d78e19dfabea2a7664b3afd9627649bc Mon Sep 17 00:00:00 2001
+From: glimmer-spark contributors <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 05:04:41 -0500
+Subject: [PATCH 1/3] cuda: DGX Spark GB10 uses 16-row few-row MMQ tiles for
+ 9-16 columns
+
+32-row (tall) tiles were slower on GB10 for column-group 2: Glimmer-1.5-30B Q4_K
+verify pass 16 cols 84.6 -> 73.6 ms, 11 cols 83 -> 72.7 ms (floor 64 ms at
+232 GB/s). Lets speculative drafts of 9-15 tokens verify at near the cost of 8.
+---
+ ggml/src/ggml-cuda/mmq-few.cu | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 08f3219..1657ae6 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1354,6 +1354,10 @@ static int mmq_few_ncg(const int64_t ncols) {
+ // With 4-bit src1 (fp4) there are few src1 loads per unit and the 32-row tiles are slower.
+ static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_x, const bool fp4) {
+     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++    // DGX Spark GB10: 32-row tiles are slower for 9-16 columns (Q4_K Glimmer-30B: 16 cols 84.6 -> 73.6 ms per pass)
++    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GB10) {
++        return 1;
++    }
+     return mmq_few_tall_supported(type) && !fp4 && ncg == 2 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
+ }
+ 
+-- 
+2.43.0
+
